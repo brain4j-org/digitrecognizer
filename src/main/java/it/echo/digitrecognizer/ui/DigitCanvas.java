@@ -1,5 +1,6 @@
 package it.echo.digitrecognizer.ui;
 
+import java.awt.AlphaComposite;
 import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Cursor;
@@ -21,19 +22,33 @@ import java.util.ArrayList;
 import java.util.List;
 
 import javax.swing.JComponent;
+import javax.swing.SwingUtilities;
 
+/**
+ * Drawing surface that captures freehand input on a 28 × 28 grid and exposes
+ * it as a normalized pixel array for the recognizer.
+ */
 public final class DigitCanvas extends JComponent {
 
+    /**
+     * Notified when the canvas content changes.
+     */
     public interface Listener {
 
+        /**
+         * Called after a stroke, an erase or a clear.
+         *
+         * @param hasInk whether any visible ink remains on the canvas
+         */
         void onCanvasChanged(boolean hasInk);
     }
 
     private static final int GRID = 28;
     private static final int RASTER = GRID * 20;
     private static final double MIN_POINT_DISTANCE = 0.015;
+    private static final float ERASER_MARGIN_CELLS = 0.12f;
 
-    private record Stroke(List<Point2D.Double> points, float brushCells) {
+    private record Stroke(List<Point2D.Double> points, float brushCells, boolean erase) {
     }
 
     private final List<Stroke> strokes = new ArrayList<>();
@@ -45,12 +60,20 @@ public final class DigitCanvas extends JComponent {
     private int staticLayerWidth;
     private int staticLayerHeight;
 
+    private BufferedImage inkLayer;
+    private boolean inkLayerDirty = true;
+    private int inkLayerWidth;
+    private int inkLayerHeight;
+
     private Listener listener = hasInk -> { };
     private List<Point2D.Double> activePoints;
     private float activeBrush = 2.0f;
     private float brushCells = 2.0f;
     private Point2D.Double cursorCell;
     private boolean drawing;
+    private boolean eraser;
+    private boolean activeErase;
+    private boolean inkPresent;
 
     public DigitCanvas() {
         setOpaque(true);
@@ -58,11 +81,17 @@ public final class DigitCanvas extends JComponent {
         setMinimumSize(new Dimension(300, 300));
         setCursor(Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR));
         setFocusable(true);
+        setToolTipText("Left-click to draw · right-click to clear");
 
         MouseAdapter mouse = new MouseAdapter() {
             @Override
             public void mousePressed(MouseEvent event) {
                 requestFocusInWindow();
+
+                if (SwingUtilities.isRightMouseButton(event)) {
+                    clear();
+                    return;
+                }
 
                 Point2D.Double point = toCell(event.getPoint(), false);
 
@@ -73,7 +102,14 @@ public final class DigitCanvas extends JComponent {
                 activePoints = new ArrayList<>();
                 activePoints.add(point);
                 activeBrush = brushCells;
+                activeErase = eraser;
                 drawing = true;
+
+                if (activeErase) {
+                    ensureInkLayer();
+                    eraseSegment(point, point);
+                }
+
                 repaint();
             }
 
@@ -93,6 +129,11 @@ public final class DigitCanvas extends JComponent {
 
                 if (last.distance(point) >= MIN_POINT_DISTANCE) {
                     activePoints.add(point);
+
+                    if (activeErase) {
+                        eraseSegment(last, point);
+                    }
+
                     repaint();
                 }
             }
@@ -103,16 +144,30 @@ public final class DigitCanvas extends JComponent {
                     return;
                 }
 
+                if (event.isPopupTrigger()) {
+                    drawing = false;
+                    activePoints = null;
+                    clear();
+                    return;
+                }
+
                 drawing = false;
 
                 if (activePoints != null && !activePoints.isEmpty()) {
-                    Stroke stroke = new Stroke(List.copyOf(activePoints), activeBrush);
+                    Stroke stroke = new Stroke(List.copyOf(activePoints), activeBrush, activeErase);
                     strokes.add(stroke);
-                    appendToStaticLayer(stroke);
+
+                    if (stroke.erase()) {
+                        appendToInkLayer(stroke);
+                        recomputeInkPresent();
+                    } else {
+                        inkPresent = true;
+                        appendToInkLayer(stroke);
+                    }
                 }
 
                 activePoints = null;
-                listener.onCanvasChanged(!strokes.isEmpty());
+                listener.onCanvasChanged(hasInk());
                 repaint();
             }
 
@@ -133,27 +188,83 @@ public final class DigitCanvas extends JComponent {
         addMouseMotionListener(mouse);
     }
 
+    /**
+     * Sets the listener notified when the canvas content changes.
+     *
+     * @param listener the listener, or {@code null} to disable notifications
+     */
     public void setListener(Listener listener) {
         this.listener = listener == null ? hasInk -> { } : listener;
     }
 
+    /**
+     * Sets the brush and eraser size in grid cells.
+     *
+     * @param cells requested size, clamped to the supported range
+     */
     public void setBrushCells(float cells) {
         brushCells = Math.max(0.8f, Math.min(3.6f, cells));
         repaint();
     }
 
+    /**
+     * Returns the current brush size in grid cells.
+     *
+     * @return the brush size in grid cells
+     */
     public float getBrushCells() {
         return brushCells;
     }
 
-    public boolean hasInk() {
-        return !strokes.isEmpty() || activePoints != null;
+    /**
+     * Selects whether left-click strokes draw ink or erase existing ink.
+     *
+     * @param eraser {@code true} to enable the eraser
+     */
+    public void setEraser(boolean eraser) {
+        this.eraser = eraser;
+        repaint();
     }
 
+    /**
+     * Checks whether the eraser tool is active.
+     *
+     * @return {@code true} if left-click strokes erase ink
+     */
+    public boolean isEraser() {
+        return eraser;
+    }
+
+    /**
+     * Checks whether the canvas currently contains visible ink.
+     *
+     * @return {@code true} if at least one visible stroke remains
+     */
+    public boolean hasInk() {
+        return inkPresent || (activePoints != null && !activePoints.isEmpty() && !activeErase);
+    }
+
+    /**
+     * Checks whether the last stroke can be undone.
+     *
+     * @return {@code true} if the undo history is not empty
+     */
     public boolean canUndo() {
         return !strokes.isEmpty();
     }
 
+    /**
+     * Rebuilds the cached layers with the colors of the current theme.
+     */
+    public void refreshTheme() {
+        staticLayerDirty = true;
+        inkLayerDirty = true;
+        repaint();
+    }
+
+    /**
+     * Removes all strokes and clears the undo history.
+     */
     public void clear() {
         if (strokes.isEmpty() && activePoints == null) {
             return;
@@ -162,11 +273,16 @@ public final class DigitCanvas extends JComponent {
         strokes.clear();
         activePoints = null;
         drawing = false;
+        inkPresent = false;
         staticLayerDirty = true;
+        inkLayerDirty = true;
         listener.onCanvasChanged(false);
         repaint();
     }
 
+    /**
+     * Removes the last stroke or eraser stroke from the canvas.
+     */
     public void undo() {
         if (strokes.isEmpty()) {
             return;
@@ -174,10 +290,17 @@ public final class DigitCanvas extends JComponent {
 
         strokes.removeLast();
         staticLayerDirty = true;
-        listener.onCanvasChanged(!strokes.isEmpty());
+        inkLayerDirty = true;
+        recomputeInkPresent();
+        listener.onCanvasChanged(hasInk());
         repaint();
     }
 
+    /**
+     * Renders the canvas at 28 × 28 and returns the normalized ink values.
+     *
+     * @return 784 values in row-major order, each in the range {@code [0, 1]}
+     */
     public float[] toGrid() {
         if (!hasInk()) {
             return new float[GRID * GRID];
@@ -193,7 +316,7 @@ public final class DigitCanvas extends JComponent {
         }
 
         if (activePoints != null && !activePoints.isEmpty()) {
-            drawRasterStroke(g, new Stroke(activePoints, activeBrush));
+            drawRasterStroke(g, new Stroke(activePoints, activeBrush, activeErase));
         }
 
         g.dispose();
@@ -235,6 +358,7 @@ public final class DigitCanvas extends JComponent {
         }
 
         ensureStaticLayer();
+        ensureInkLayer();
 
         if (staticLayer != null) {
             g.drawImage(staticLayer, 0, 0, null);
@@ -243,11 +367,15 @@ public final class DigitCanvas extends JComponent {
             g.fillRect(0, 0, getWidth(), getHeight());
         }
 
+        if (inkLayer != null) {
+            g.drawImage(inkLayer, 0, 0, null);
+        }
+
         RoundRectangle2D shape = boardShape(board);
         g.clip(shape);
 
-        if (activePoints != null && !activePoints.isEmpty()) {
-            drawScreenStroke(g, board, new Stroke(activePoints, activeBrush));
+        if (activePoints != null && !activePoints.isEmpty() && !activeErase) {
+            drawScreenStroke(g, board, new Stroke(activePoints, activeBrush, false));
         }
 
         if (cursorCell != null && !drawing) {
@@ -299,34 +427,114 @@ public final class DigitCanvas extends JComponent {
         drawGrid(g, board);
         drawCornerMarks(g, board);
 
-        g.clip(shape);
-
-        for (Stroke stroke : strokes) {
-            drawScreenStroke(g, board, stroke);
-        }
-
-        g.setClip(null);
         g.dispose();
 
         staticLayerDirty = false;
     }
 
-    private void appendToStaticLayer(Stroke stroke) {
-        if (staticLayer == null
-            || staticLayerDirty
-            || staticLayerWidth != getWidth()
-            || staticLayerHeight != getHeight()) {
-            staticLayerDirty = true;
+    private void ensureInkLayer() {
+        int width = getWidth();
+        int height = getHeight();
+
+        if (width <= 0 || height <= 0) {
             return;
         }
 
-        Graphics2D g = staticLayer.createGraphics();
+        if (inkLayer == null || width != inkLayerWidth || height != inkLayerHeight) {
+            inkLayer = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+            inkLayerWidth = width;
+            inkLayerHeight = height;
+            inkLayerDirty = true;
+        }
+
+        if (!inkLayerDirty) {
+            return;
+        }
+
+        Rectangle board = boardBounds();
+
+        if (board.width <= 0) {
+            inkLayerDirty = false;
+            return;
+        }
+
+        Graphics2D g = inkLayer.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setComposite(AlphaComposite.Clear);
+        g.fillRect(0, 0, width, height);
+        g.setComposite(AlphaComposite.SrcOver);
+        g.clip(boardShape(board));
+
+        for (Stroke stroke : strokes) {
+            drawScreenStroke(g, board, stroke);
+        }
+
+        g.dispose();
+        inkLayerDirty = false;
+    }
+
+    private void appendToInkLayer(Stroke stroke) {
+        if (inkLayer == null
+            || inkLayerDirty
+            || inkLayerWidth != getWidth()
+            || inkLayerHeight != getHeight()) {
+            inkLayerDirty = true;
+            return;
+        }
+
+        Graphics2D g = inkLayer.createGraphics();
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
 
         Rectangle board = boardBounds();
         g.clip(boardShape(board));
         drawScreenStroke(g, board, stroke);
         g.dispose();
+    }
+
+    private void eraseSegment(Point2D.Double from, Point2D.Double to) {
+        if (inkLayer == null || inkLayerDirty) {
+            return;
+        }
+
+        Graphics2D g = inkLayer.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+        Rectangle board = boardBounds();
+        g.clip(boardShape(board));
+
+        List<Point2D.Double> points = from.distance(to) < 1e-6 ? List.of(from) : List.of(from, to);
+        drawScreenStroke(g, board, new Stroke(points, activeBrush, true));
+        g.dispose();
+    }
+
+    private void recomputeInkPresent() {
+        ensureInkLayer();
+
+        if (inkLayer == null) {
+            inkPresent = false;
+
+            for (Stroke stroke : strokes) {
+                if (!stroke.erase()) {
+                    inkPresent = true;
+                    return;
+                }
+            }
+
+            return;
+        }
+
+        int width = inkLayer.getWidth();
+        int height = inkLayer.getHeight();
+        int[] pixels = inkLayer.getRGB(0, 0, width, height, null, 0, width);
+
+        for (int pixel : pixels) {
+            if (((pixel >>> 24) & 0xFF) > 8) {
+                inkPresent = true;
+                return;
+            }
+        }
+
+        inkPresent = false;
     }
 
     private RoundRectangle2D boardShape(Rectangle board) {
@@ -386,15 +594,17 @@ public final class DigitCanvas extends JComponent {
         }
 
         float cell = board.width / (float) GRID;
+        float brush = stroke.erase() ? stroke.brushCells() + ERASER_MARGIN_CELLS : stroke.brushCells();
+        g.setComposite(stroke.erase() ? AlphaComposite.DstOut : AlphaComposite.SrcOver);
         g.setColor(Theme.INK);
         g.setStroke(new BasicStroke(
-            Math.max(1.2f, stroke.brushCells() * cell),
+            Math.max(1.2f, brush * cell),
             BasicStroke.CAP_ROUND,
             BasicStroke.JOIN_ROUND));
 
         if (points.size() == 1) {
             Point2D.Double point = points.getFirst();
-            double radius = stroke.brushCells() * cell / 2.0;
+            double radius = brush * cell / 2.0;
             g.fill(new Ellipse2D.Double(
                 board.x + point.x * cell - radius,
                 board.y + point.y * cell - radius,
@@ -417,14 +627,16 @@ public final class DigitCanvas extends JComponent {
     private void drawRasterStroke(Graphics2D g, Stroke stroke) {
         List<Point2D.Double> points = stroke.points();
         float cell = RASTER / (float) GRID;
+        float brush = stroke.erase() ? stroke.brushCells() + ERASER_MARGIN_CELLS : stroke.brushCells();
+        g.setComposite(stroke.erase() ? AlphaComposite.DstOut : AlphaComposite.SrcOver);
         g.setStroke(new BasicStroke(
-            stroke.brushCells() * cell,
+            brush * cell,
             BasicStroke.CAP_ROUND,
             BasicStroke.JOIN_ROUND));
 
         if (points.size() == 1) {
             Point2D.Double point = points.getFirst();
-            double radius = stroke.brushCells() * cell / 2.0;
+            double radius = brush * cell / 2.0;
             g.fill(new Ellipse2D.Double(
                 point.x * cell - radius, point.y * cell - radius, radius * 2, radius * 2));
             return;
@@ -463,7 +675,8 @@ public final class DigitCanvas extends JComponent {
 
     private void drawCursor(Graphics2D g, Rectangle board) {
         float cell = board.width / (float) GRID;
-        float radius = brushCells * cell / 2f;
+        float brush = eraser ? brushCells + ERASER_MARGIN_CELLS : brushCells;
+        float radius = brush * cell / 2f;
         float x = board.x + (float) cursorCell.x * cell;
         float y = board.y + (float) cursorCell.y * cell;
 

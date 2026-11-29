@@ -10,10 +10,15 @@ import java.awt.image.BufferedImage;
 
 import javax.swing.JComponent;
 
+/**
+ * Small preview of the 28 × 28 array that is sent to the recognizer.
+ */
 public final class InputPreview extends JComponent {
 
     private static final int SIZE = 28;
     private final BufferedImage image = new BufferedImage(SIZE, SIZE, BufferedImage.TYPE_INT_RGB);
+
+    private float[] lastInput;
 
     public InputPreview() {
         setOpaque(false);
@@ -22,13 +27,47 @@ public final class InputPreview extends JComponent {
         clear();
     }
 
+    /**
+     * Shows the given normalized pixels in the preview.
+     *
+     * @param pixels 784 values in row-major order
+     */
     public void setInput(float[] pixels) {
+        lastInput = pixels.clone();
+        renderInput();
+    }
+
+    /**
+     * Re-renders the preview with the colors of the current theme.
+     */
+    public void refreshTheme() {
+        if (lastInput == null) {
+            clear();
+            return;
+        }
+
+        renderInput();
+    }
+
+    /**
+     * Resets the preview to the empty background.
+     */
+    public void clear() {
+        lastInput = null;
+        Graphics2D g = image.createGraphics();
+        g.setColor(Theme.CARD_INNER);
+        g.fillRect(0, 0, SIZE, SIZE);
+        g.dispose();
+        repaint();
+    }
+
+    private void renderInput() {
         Color background = Theme.CARD_INNER;
         Color ink = Theme.INK;
 
         for (int y = 0; y < SIZE; y++) {
             for (int x = 0; x < SIZE; x++) {
-                float value = Math.clamp(pixels[y * SIZE + x], 0f, 1f);
+                float value = Math.clamp(lastInput[y * SIZE + x], 0f, 1f);
                 int red = Math.round(background.getRed() + (ink.getRed() - background.getRed()) * value);
                 int green = Math.round(background.getGreen() + (ink.getGreen() - background.getGreen()) * value);
                 int blue = Math.round(background.getBlue() + (ink.getBlue() - background.getBlue()) * value);
@@ -36,14 +75,6 @@ public final class InputPreview extends JComponent {
             }
         }
 
-        repaint();
-    }
-
-    public void clear() {
-        Graphics2D g = image.createGraphics();
-        g.setColor(Theme.CARD_INNER);
-        g.fillRect(0, 0, SIZE, SIZE);
-        g.dispose();
         repaint();
     }
 

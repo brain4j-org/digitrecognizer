@@ -9,6 +9,10 @@ import java.awt.geom.RoundRectangle2D;
 import javax.swing.JPanel;
 import javax.swing.border.EmptyBorder;
 
+/**
+ * Rounded panel that paints the card surface and border with the active theme
+ * colors.
+ */
 public class Card extends JPanel {
 
     private final int radius;
@@ -20,7 +24,7 @@ public class Card extends JPanel {
     }
 
     public Card(int radius) {
-        this(Theme.CARD_TOP, Theme.BORDER, radius, 0);
+        this(null, null, radius, 0);
     }
 
     public Card(Color fill, Color border, int radius, int padding) {
@@ -42,10 +46,10 @@ public class Card extends JPanel {
         RoundRectangle2D shape = new RoundRectangle2D.Float(
             0.5f, 0.5f, width - 1f, height - 1f, radius, radius);
 
-        g.setColor(fill);
+        g.setColor(fill != null ? fill : Theme.CARD_TOP);
         g.fill(shape);
 
-        g.setColor(border);
+        g.setColor(border != null ? border : Theme.BORDER);
         g.draw(shape);
 
         g.dispose();

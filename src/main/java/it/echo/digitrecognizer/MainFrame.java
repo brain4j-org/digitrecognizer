@@ -5,6 +5,7 @@ import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.GridLayout;
 import java.awt.Insets;
 import java.awt.Toolkit;
 import java.awt.event.ActionEvent;
@@ -17,6 +18,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 
 import javax.swing.AbstractAction;
+import javax.swing.AbstractButton;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
@@ -27,7 +29,9 @@ import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JSlider;
+import javax.swing.JToggleButton;
 import javax.swing.KeyStroke;
+import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
 import javax.swing.Timer;
@@ -42,6 +46,9 @@ import it.echo.digitrecognizer.ui.PredictionPanel;
 import it.echo.digitrecognizer.ui.ProbabilityPanel;
 import it.echo.digitrecognizer.ui.Theme;
 
+/**
+ * Main application window: drawing canvas, recognition results and controls.
+ */
 public final class MainFrame extends JFrame {
 
     private static final int DEBOUNCE_MILLIS = 60;
@@ -53,7 +60,10 @@ public final class MainFrame extends JFrame {
     private final JLabel statusLabel = new JLabel("Loading model…");
     private final JButton undoButton = createButton("Undo", false);
     private final JButton clearButton = createButton("Clear", true);
+    private final JToggleButton eraserButton = createGhostToggle("Erase");
+    private final JToggleButton themeToggle = createGhostToggle("White mode");
     private final JCheckBox gpuCheckBox = new JCheckBox("Use GPU");
+    private final JLabel canvasHintLabel = new JLabel();
 
     private final Timer debounce;
     private final AtomicLong requestId = new AtomicLong();
@@ -77,6 +87,12 @@ public final class MainFrame extends JFrame {
         undoButton.setEnabled(false);
         undoButton.addActionListener(event -> canvas.undo());
         clearButton.addActionListener(event -> canvas.clear());
+
+        eraserButton.setToolTipText("Draw with the eraser instead of the brush");
+        eraserButton.addActionListener(event -> applyTool());
+        themeToggle.setToolTipText("Switch the interface to white mode");
+        themeToggle.addActionListener(event -> setLightMode(themeToggle.isSelected()));
+        gpuCheckBox.addActionListener(event -> toggleGpu());
 
         setContentPane(buildRoot());
 
@@ -139,7 +155,7 @@ public final class MainFrame extends JFrame {
 
         titles.add(wordmark);
 
-        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
+        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 14, 0));
         right.setOpaque(false);
 
         gpuCheckBox.setOpaque(false);
@@ -147,10 +163,16 @@ public final class MainFrame extends JFrame {
         gpuCheckBox.setForeground(Theme.BONE_SOFT);
         gpuCheckBox.setFocusPainted(false);
         gpuCheckBox.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        gpuCheckBox.setToolTipText("Load the model on the GPU and use hardware acceleration");
-        gpuCheckBox.setEnabled(false);
-        gpuCheckBox.addActionListener(event -> toggleGpu());
+
+        if (gpuCheckBox.getToolTipText() == null) {
+            gpuCheckBox.setToolTipText("Load the model on the GPU and use hardware acceleration");
+        }
+
+        gpuCheckBox.setEnabled(modelReady && !switchingDevice);
         right.add(gpuCheckBox);
+
+        styleGhostToggle(themeToggle);
+        right.add(themeToggle);
 
         header.add(titles, BorderLayout.WEST);
         header.add(right, BorderLayout.EAST);
@@ -207,6 +229,10 @@ public final class MainFrame extends JFrame {
         brush.add(brushLabel);
         brush.add(Box.createHorizontalStrut(10));
         brush.add(slider);
+        brush.add(Box.createHorizontalStrut(12));
+
+        styleGhostToggle(eraserButton);
+        brush.add(eraserButton);
 
         header.add(labels, BorderLayout.WEST);
         header.add(brush, BorderLayout.EAST);
@@ -217,16 +243,12 @@ public final class MainFrame extends JFrame {
             BorderFactory.createMatteBorder(1, 0, 0, 0, Theme.BORDER_SOFT),
             new EmptyBorder(12, 0, 0, 0)));
 
-        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        actions.setOpaque(false);
-        actions.add(undoButton);
-        actions.add(clearButton);
-
-        JLabel shortcutHint = new JLabel("Ctrl+Z · C");
-        shortcutHint.setFont(Theme.mono(Font.PLAIN, 9.5f));
-        shortcutHint.setForeground(Theme.alpha(Theme.FAINT, 180));
-        shortcutHint.setBorder(new EmptyBorder(0, 8, 0, 0));
-        actions.add(shortcutHint);
+        canvasHintLabel.setText(eraserButton.isSelected()
+            ? "Left-click erases · right-click clears"
+            : "Right-click clears the canvas");
+        canvasHintLabel.setFont(Theme.mono(Font.PLAIN, 9.5f));
+        canvasHintLabel.setForeground(Theme.alpha(Theme.FAINT, 180));
+        canvasHintLabel.setBorder(new EmptyBorder(0, 2, 0, 0));
 
         JPanel preview = new JPanel();
         preview.setOpaque(false);
@@ -245,9 +267,8 @@ public final class MainFrame extends JFrame {
         preview.add(Box.createVerticalStrut(4));
         preview.add(inputPreview);
 
-        footer.add(actions, BorderLayout.WEST);
+        footer.add(canvasHintLabel, BorderLayout.WEST);
         footer.add(preview, BorderLayout.EAST);
-
         card.add(header, BorderLayout.NORTH);
         card.add(canvas, BorderLayout.CENTER);
         card.add(footer, BorderLayout.SOUTH);
@@ -294,19 +315,54 @@ public final class MainFrame extends JFrame {
         side.add(predictionCard);
         side.add(Box.createVerticalStrut(12));
         side.add(probabilitiesCard);
+        side.add(Box.createVerticalStrut(14));
+        side.add(buildCanvasActions());
         side.add(Box.createVerticalGlue());
         side.add(footer);
 
         return side;
     }
 
+    private JComponent buildCanvasActions() {
+        JPanel actions = new JPanel(new BorderLayout(0, 9));
+        actions.setOpaque(false);
+        actions.setAlignmentX(LEFT_ALIGNMENT);
+        actions.setPreferredSize(new Dimension(368, 72));
+        actions.setMaximumSize(new Dimension(Integer.MAX_VALUE, 72));
+        actions.setMinimumSize(new Dimension(0, 72));
+
+        JPanel row = new JPanel(new GridLayout(1, 2, 12, 0));
+        row.setOpaque(false);
+        row.setPreferredSize(new Dimension(368, 48));
+        styleButton(undoButton);
+        styleButton(clearButton);
+        row.add(undoButton);
+        row.add(clearButton);
+
+        JLabel hint = new JLabel("Right-click clears · Ctrl+Z undo · C clear · E eraser", SwingConstants.CENTER);
+        hint.setFont(Theme.mono(Font.PLAIN, 9.5f));
+        hint.setForeground(Theme.alpha(Theme.FAINT, 190));
+
+        actions.add(row, BorderLayout.CENTER);
+        actions.add(hint, BorderLayout.SOUTH);
+
+        return actions;
+    }
+
     private JButton createButton(String text, boolean primary) {
         JButton button = new JButton(text);
-        button.setFont(Theme.mono(Font.BOLD, 10.5f));
+        button.putClientProperty("primary", primary);
         button.setFocusPainted(false);
         button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        button.setMargin(new Insets(7, 15, 7, 15));
-        button.setPreferredSize(new Dimension(92, 34));
+        button.setMargin(new Insets(13, 22, 13, 22));
+        button.setPreferredSize(new Dimension(178, 48));
+        styleButton(button);
+        return button;
+    }
+
+    private void styleButton(JButton button) {
+        boolean primary = Boolean.TRUE.equals(button.getClientProperty("primary"));
+        button.setFont(Theme.mono(Font.BOLD, 13f));
 
         if (primary) {
             button.setBackground(Theme.INK);
@@ -321,8 +377,61 @@ public final class MainFrame extends JFrame {
             button.putClientProperty("JButton.hoverBackground", Theme.PAPER_DEEP);
             button.putClientProperty("JButton.pressedBackground", Theme.LINE_SOFT);
         }
+    }
 
+    private static JToggleButton createGhostToggle(String text) {
+        JToggleButton button = new JToggleButton(text);
+        button.setFocusPainted(false);
+        button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        button.setMargin(new Insets(5, 11, 5, 11));
         return button;
+    }
+
+    private static void styleGhostToggle(AbstractButton button) {
+        button.setFont(Theme.mono(Font.PLAIN, 10.5f));
+        putToggleColor(button, "borderColor", Theme.LINE);
+        putToggleColor(button, "hoverBackground", Theme.PAPER_DEEP);
+        putToggleColor(button, "pressedBackground", Theme.LINE_SOFT);
+        putToggleColor(button, "selectedBackground", Theme.ACCENT_SOFT);
+        putToggleColor(button, "selectedForeground", Theme.INK);
+    }
+
+    private static void putToggleColor(AbstractButton button, String key, Object value) {
+        button.putClientProperty("JButton." + key, value);
+        button.putClientProperty("JToggleButton." + key, value);
+    }
+
+    private void applyTool() {
+        boolean erase = eraserButton.isSelected();
+        canvas.setEraser(erase);
+        canvas.setToolTipText(erase
+            ? "Left-click to erase · right-click to clear"
+            : "Left-click to draw · right-click to clear");
+        canvasHintLabel.setText(erase
+            ? "Left-click erases · right-click clears"
+            : "Right-click clears the canvas");
+        canvas.repaint();
+    }
+
+    private void setLightMode(boolean light) {
+        Theme.Mode mode = light ? Theme.Mode.LIGHT : Theme.Mode.DARK;
+
+        if (Theme.mode() == mode) {
+            return;
+        }
+
+        Theme.setMode(mode);
+        themeToggle.setToolTipText(light
+            ? "Switch the interface back to dark mode"
+            : "Switch the interface to white mode");
+
+        canvas.refreshTheme();
+        inputPreview.refreshTheme();
+
+        SwingUtilities.updateComponentTreeUI(this);
+        setContentPane(buildRoot());
+        revalidate();
+        repaint();
     }
 
     private void toggleGpu() {
@@ -401,6 +510,15 @@ public final class MainFrame extends JFrame {
             @Override
             public void actionPerformed(ActionEvent event) {
                 canvas.undo();
+            }
+        });
+
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+            .put(KeyStroke.getKeyStroke(KeyEvent.VK_E, 0), "toggleEraser");
+        root.getActionMap().put("toggleEraser", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent event) {
+                eraserButton.doClick();
             }
         });
     }
