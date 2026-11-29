@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build shadow jar
@@ -36,3 +40,39 @@ jobs:
           name: digitrecognizer-shadowjar
           path: build/libs/digitrecognizer-all.jar
           if-no-files-found: error
+
+  release:
+    name: Publish continuous release
+    needs: build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download shadow jar
+        uses: actions/download-artifact@v4.3.0
+        with:
+          name: digitrecognizer-shadowjar
+          path: build/libs
+
+      - name: Publish continuous release
+        uses: softprops/action-gh-release@v3.0.4
+        with:
+          tag_name: continuous
+          name: Continuous build
+          prerelease: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: build/libs/digitrecognizer-all.jar
+          body: |
+            Automatic build of `${{ github.sha }}` from `${{ github.ref_name }}`.
+
+            Run it with:
+
+            ```
+            java --add-modules jdk.incubator.vector -jar digitrecognizer-all.jar
+            ```
+
+            This release is updated on every push to `main`.

@@ -10,6 +10,11 @@ Local recognition of handwritten digits with a Swing/FlatLaf interface and Brain
 - JDK 22
 - Slangc (to use the GPU)
 
+## Download
+
+Every push to `main` publishes a fresh `digitrecognizer-all.jar` to the
+[continuous release](https://github.com/brain4j-org/digitrecognizer/releases/tag/continuous).
+
 ## Build and run
 
 Build a single runnable jar that contains the application, all dependencies and the trained model:
